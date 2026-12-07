@@ -5,6 +5,10 @@
 #include <driver/gpio.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
+#ifdef USE_ESP_IDF
+#include "esphome/components/uart/uart_component_esp_idf.h"
+#define CN105_HAS_IDF_UART 1
+#endif
 #endif
 
 using namespace esphome;
@@ -33,7 +37,14 @@ CN105Climate::CN105Climate(uart::UARTComponent* uart, bool lossnay) :
     profile_(cn105::make_protocol_profile(*this, lossnay)),
     scheduler_(
         // send callback: send a packet via buildAndSendInfoPacket
-        [this](uint8_t code) { this->buildAndSendInfoPacket(code); },
+        [this](uint8_t code) {
+            const bool sent = this->buildAndSendInfoPacket(code);
+            if (!sent && this->loopCycle.isCycleRunning()) {
+                // Polls regenerate themselves: end this cycle, a new one starts after the reconnect.
+                this->loopCycle.cycleEnded(true);
+            }
+            return sent;
+        },
         // timeout_callback: uses set_timeout from component
         [this](const std::string& name, uint32_t timeout_ms, std::function<void()> callback) {
             this->set_timeout(name.c_str(), timeout_ms, std::move(callback));
@@ -41,8 +52,27 @@ CN105Climate::CN105Climate(uart::UARTComponent* uart, bool lossnay) :
         // terminate_callback: completes the cycle
         [this]() { this->terminateCycle(); },
         // context_callback: Returns 'this' for the 'canSend' and 'onResponse' callbacks.
-        [this]() -> CN105Climate* { return this; }
-    ) {
+        [this]() -> CN105Climate* { return this; },
+        // abandon_callback: stop waiting for the reply of a request that soft-timed out
+        [this]() {
+            if (this->bus_gate_.outstanding_kind() == cn105::BusRequestKind::INFO_REQUEST)
+                this->bus_gate_.release();
+        }
+    ),
+    handshake_(cn105::HandshakeHooks{
+        [this]() { this->sendInstallerConnectPacket(); },
+        [this](const char* name, uint32_t timeout_ms, std::function<void()> callback) {
+            this->set_timeout(name, timeout_ms, std::move(callback));
+        },
+        [this](const char* name) { this->cancel_timeout(name); },
+        [this]() { this->setHeatpumpConnected(true); },
+        [this]() {
+            ESP_LOGE(LOG_CONN_TAG, "--> Heatpump did not reply: NOT CONNECTED <--");
+            ESP_LOGI(LOG_CONN_TAG, "Reinitializing UART and trying to connect again...");
+            this->reconnectUART();
+        },
+        [this](cn105::HandshakeEvent event) { this->onHandshakeEvent(event); }
+    }) {
 
     // Current temperature + action via version-shimmed ClimateTraits API (#733).
     cn105_traits_add_current_temp_and_action(this->traits_);
@@ -79,7 +109,7 @@ CN105Climate::CN105Climate(uart::UARTComponent* uart, bool lossnay) :
 
     this->powerRequestWithoutResponses = 0;     // power request is not supported by all heatpump #112
 
-    this->remote_temp_timeout_ = 4294967295;    // uint32_t max
+    this->remote_temp_timeout_ = UINT32_MAX;
     this->generateExtraComponents();
     this->loopCycle.init();
     this->wantedSettings.resetSettings();
@@ -123,11 +153,16 @@ void CN105Climate::registerInfoRequests() {
     r_hvac_opts.onResponse = [this](CN105Climate& self) { (void)self; this->getHVACOptionsFromResponsePacket(); };
     scheduler_.register_request(r_hvac_opts);
 
-    // Placeholders
-    InfoRequest r_error_info("error_info", "Error Info", 0x04, 3, 0);
+    // 0x04 Error info: only read by the error code sensor, so only polled when one is configured.
+    // Decided at send time: the sensor setter runs after this constructor, so error_code_sensor_
+    // is still null here. A soft timeout, as for the other optional requests, keeps a unit that
+    // doesn't answer from stalling the cycle (and the remote temperature sent at its end).
+    InfoRequest r_error_info("error_info", "Error Info", 0x04, 3, 500);
+    r_error_info.canSend = [this](const CN105Climate& self) { (void)self; return this->error_code_sensor_ != nullptr; };
     r_error_info.onResponse = [this](CN105Climate& self) { (void)self; this->getErrorInfoFromResponsePacket(); };
     scheduler_.register_request(r_error_info);
 
+    // Placeholders
     InfoRequest r_timers("timers", "Timers", 0x05, 1, 0);
     r_timers.disabled = true;
     scheduler_.register_request(r_timers);
@@ -167,7 +202,7 @@ void CN105Climate::registerHardwareSettingsRequests() {
     InfoRequest r_funcs1("functions1", "Functions Part 1", 0x20, 3, 0, interval, LOG_FUNCTIONS_TAG);
     r_funcs1.onResponse = [this, check_and_disable](CN105Climate& self) {
         // Log the raw packet and decoded pairs even if the unit returns all zeros
-        self.hpPacketDebug(self.data, self.parser_.data_length(), "RX 0x20");
+        self.hpPacketDebug(self.parser_.raw(), self.parser_.frame_size(), "RX 0x20");
         if (check_and_disable(self, 0x20)) {
             ESP_LOGD(LOG_FUNCTIONS_TAG, "Got functions packet 1 (via InfoRequest)");
         }
@@ -181,7 +216,7 @@ void CN105Climate::registerHardwareSettingsRequests() {
     InfoRequest r_funcs2("functions2", "Functions Part 2", 0x22, 3, 0, interval, LOG_FUNCTIONS_TAG);
     r_funcs2.onResponse = [this, check_and_disable](CN105Climate& self) {
         // Log the raw packet and decoded pairs even if the unit returns all zeros
-        self.hpPacketDebug(self.data, self.parser_.data_length(), "RX 0x22");
+        self.hpPacketDebug(self.parser_.raw(), self.parser_.frame_size(), "RX 0x22");
         if (check_and_disable(self, 0x22)) {
             ESP_LOGD(LOG_FUNCTIONS_TAG, "Got functions packet 2 (via InfoRequest)");
             self.functionsArrived();
@@ -221,7 +256,7 @@ void CN105Climate::pingExternalTemperature() {
 
 void CN105Climate::set_remote_temp_timeout(uint32_t timeout) {
     this->remote_temp_timeout_ = timeout;
-    if (timeout == 4294967295) {
+    if (timeout == UINT32_MAX) {
         ESP_LOGI(LOG_REMOTE_TEMP, "set_remote_temp_timeout is set to never.");
     } else {
         //ESP_LOGI(LOG_ACTION_EVT_TAG, "set_remote_temp_timeout is set to %lu", timeout);
@@ -363,18 +398,21 @@ void CN105Climate::disconnectUART() {
     ESP_LOGD(TAG, "disconnectUART()");
     this->uart_setup_switch = false;
     this->setHeatpumpConnected(false);
+    if (this->loopCycle.isCycleRunning()) {
+        this->loopCycle.cycleEnded(true);
+    }
+    this->handshake_.on_disconnect();
     // Legacy booleans removed — state managed by FSM (setHeatpumpConnected / transition_to_)
     this->firstRun = true;
+    this->bus_gate_.release();
+    this->scheduler_.reset_pending();
     this->publish_state();
-
 }
 
 void CN105Climate::reconnectUART() {
     ESP_LOGD(TAG, "reconnectUART()");
     this->lastReconnectTimeMs = CUSTOM_MILLIS;
     this->disconnectUART();
-    // Disabled: Low-level UART fallback (ESP-IDF 5.4.x) can interfere with the
-    // handshake/fallback tests. We let UARTComponent generate the standard reset.
     this->force_low_level_uart_reinit();
     this->setupUART();
     this->sendFirstConnectionPacket();
@@ -416,12 +454,18 @@ bool CN105Climate::isHeatpumpConnectionActive() {
 void CN105Climate::force_low_level_uart_reinit() {
 #ifdef USE_ESP32
     // Low layer reset: reconfigure user control by UARTComponent
-    // We use the port passed by set_uart_port (fallback UART0 if unknown)
+#ifdef CN105_HAS_IDF_UART
+    // ESPHome skips the logger's UART when assigning ports, so ask for the real one.
+    // IDFUARTComponent exists only on ESP-IDF; ESP32 Arduino must keep the index fallback.
+    const uart_port_t port = static_cast<uart_port_t>(
+        static_cast<uart::IDFUARTComponent*>(this->parent_)->get_hw_serial_number());
+#else
     const uart_port_t port = (this->uart_port_ == 1) ? UART_NUM_1 :
 #ifdef UART_NUM_2
     (this->uart_port_ == 2) ? UART_NUM_2 :
 #endif
         UART_NUM_0;
+#endif
 
     ESP_LOGI(TAG, "Forcing low-level UART reinit on port %d (tx=%d, rx=%d)", (int)port, this->tx_pin_, this->rx_pin_);
 
